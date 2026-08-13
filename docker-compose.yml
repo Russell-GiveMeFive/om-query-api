@@ -1,0 +1,68 @@
+# docker-compose.yml —— 本地一键跑（不能上生产！生产用 k8s/helm）
+# 用法：
+#   docker-compose up --build
+#   curl -X POST http://127.0.0.1:8777/v1/model-metrics/query -H 'Authorization: Bearer sk-mmx-admin-dev-001' -H 'Content-Type: application/json' -d '{}'
+
+services:
+  hwom-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 内部 PyPI 镜像（按需切换；默认走官方）
+        PYPI_INDEX: ${PYPI_INDEX:-https://pypi.org/simple}
+    image: hw-om-api:0.1.0
+    container_name: hwom-api
+    restart: unless-stopped
+    ports:
+      - "8777:8777"
+    environment:
+      # 安全：django 生产必关 DEBUG
+      DJANGO_DEBUG: "0"
+      DJANGO_SECRET_KEY: "${DJANGO_SECRET_KEY:-dev-insecure-change-me}"
+      DJANGO_ALLOWED_HOSTS: "*"
+
+      # 鉴权（开发环境）
+      ADMIN_API_KEYS: "${ADMIN_API_KEYS:-sk-mmx-admin-dev-001}"
+
+      # 数据源
+      DATASOURCE_BACKEND: prometheus
+      DATASOURCE_DSN: "${DATASOURCE_DSN:-http://vmselect-api-mcp.xaminim.com/select/0/prometheus/api/v1}"
+      DATASOURCE_QUERY_TIMEOUT_MS: "3000"
+
+      # 限流
+      QPS_LIMIT_PER_CALLER: "10"
+      CONCURRENT_LIMIT_PER_GROUP: "5"
+
+      # 审计日志
+      AUDIT_LOG_TARGET: stdout
+
+      # 容器默认时区
+      TZ: Asia/Shanghai
+    volumes:
+      # 审计日志持久化（可选；生产建议接 ES / Kafka）
+      - ./logs:/app/logs
+    healthcheck:
+      # 镜像内已有 HEALTHCHECK，这里再次声明覆盖（间隔更短）
+      test: ["CMD", "curl", "-fsS", "-X", "POST", "http://127.0.0.1:8777/v1/model-metrics/query",
+             "-H", "Content-Type: application/json",
+             "-d", '{"index_names":["model_call_count"],"start_time":"2099-01-01 00:00:00","end_time":"2099-01-01 00:00:10"}']
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    # 容器默认 0.5-1.0 CPU / 256MB-512MB，可以压测后调
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: 512M
+        reservations:
+          cpus: '0.25'
+          memory: 128M
+    networks:
+      - hwom-net
+
+networks:
+  hwom-net:
+    driver: bridge

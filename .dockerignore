@@ -1,0 +1,63 @@
+# .dockerignore —— 排除不需要打进镜像的文件
+# 减少镜像体积 + 加速构建 + 避免敏感信息泄露
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+*.egg
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Django
+db.sqlite3
+db.sqlite3-journal
+local_settings.py
+*.log
+logs/
+staticfiles/
+media/
+
+# 测试 / 构建产物
+.coverage
+.coverage.*
+htmlcov/
+.pytest_cache/
+.tox/
+*.egg
+dist/
+build/
+*.whl
+
+# IDE / 编辑器
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Git / 文档
+.git/
+.gitignore
+.gitattributes
+.github/
+docs/
+*.md
+LICENSE
+
+# 环境 / 凭据 —— 关键！绝不能打进镜像
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# 容器相关 —— 不要自己包含自己
+Dockerfile
+.dockerignore
+docker-compose*.yml
