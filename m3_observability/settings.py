@@ -144,6 +144,9 @@ MODEL_METRICS = {
     # QPS / 并发限额
     "QPS_LIMIT_PER_CALLER": _env_int("QPS_LIMIT_PER_CALLER", 10),
     "CONCURRENT_LIMIT_PER_GROUP": _env_int("CONCURRENT_LIMIT_PER_GROUP", 5),
+    # 查询哪个模型（只影响底层 PromQL 的 model label，不影响对外指标名）
+    # 留空则用 constants.MODEL_FIXED（PRD 本期固定的 MiniMax-M3）
+    "MODEL": os.getenv("MODEL_METRICS_MODEL", ""),
     # 数据源（先预留配置入口，详见 model_metrics/datasources/）
     "DATASOURCE_BACKEND": os.getenv("DATASOURCE_BACKEND", "noop"),
     "DATASOURCE_DSN": os.getenv("DATASOURCE_DSN", ""),
