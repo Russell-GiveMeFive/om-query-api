@@ -3,13 +3,19 @@
 来源：
     - 数据源 URL: http://vmselect-api-mcp.xaminim.com/select/0/prometheus/api/v1
     - 服务: amadeus-open-platform / amadeus-open-platform-pre（通过 service label 区分）
-    - 模型: MiniMax-M3（通过 model label 过滤）
+    - 模型: 默认 MiniMax-M3（可用 MODEL_METRICS_MODEL 覆盖）
 
-PRD §接口说明 14 个指标的覆盖情况（2026-08-02 实测）：
-    ✅ 11 个直接 PromQL 查询（10 直采 + 1 升级：之前 unavailable 的 4 个全部找到了 series）
-    🟡  3 个含义有偏差（per-token 时延），已在响应里标 `derived=true` + `caveat` 文案
-    ❌  0 个（4 个 unavailable 已通过 `route_downstream_qps{is_error=...}` 和 `token_count_v2_sum{type="cache"}` 全部接通）
+⚠️ 2026-12-12 数据源迁移（对外指标名不变，只换底层 series）：
+    已下线：token_count_v2_count/sum/bucket、op_first_reply_latency_v2_sum/count/bucket
+    替代：  op_text_downstream_sla_*_gid 新族 + op_first_reply_latency_*（v1）
+    同时修掉三处静默错误：
+      1) 成功/失败不再用 route_downstream_qps + endpoint 正则（会把 M3.1-Flash 误当 M3），
+         改用 op_text_downstream_sla_status_total_gid 的 status_code；
+         且 daodao 协议成功时 status_code=0，必须计入成功。
+      2) per-token 时延 p99 的分位方向（旧实现 1/tps_p99 会得到 p99 < p50）。
+      3) 缓存命中率不再用 cache_hit_rate_*（与 token 口径严重矛盾），改用 cache_read / input。
 
+PRD §接口说明 14 个指标当前覆盖：✅ 12 直采 + 🟡 2 derived（per-token p50/p99）+ ❌ 0
 详见 docs/datasource-prometheus.md。
 """
 from __future__ import annotations
@@ -30,163 +36,217 @@ logger = logging.getLogger(__name__)
 BJ_TZ = timezone(timedelta(hours=8))
 
 
-# route_downstream_qps 这个 series 特殊：model label 是 endpoint 实例名而非真实模型名。
-# 把"MiniMax-M3" 映射成所有可能的 endpoint 前缀（正则在 PromQL 里拼接）。
-# 注意：未来如果新增 m3 endpoint 部署形式，这里需要同步更新（或者改成支持配置项）。
-M3_ENDPOINT_REGEX = (
-    "ep-minimax-m3.*|"
-    "inferact-m3.*|"
-    "modular-m3.*|"
-    "togetherai-m3.*|"
-    "togetherai-3-m3.*|"
-    "fireworks-m3.*"
-)
+# ===========================================================================
+# 状态码口径（2026-12-12 实测）
+# ===========================================================================
+# op_text_downstream_sla_status_total_gid 用 status_code label 区分结果，但两个协议的
+# 成功写法不同（protocol x status_code 交叉表实测）：
+#   protocol=openai -> 成功写 status_code="200"，失败写 4xx/5xx/-2
+#   protocol=daodao -> 成功**不写状态码**（status_code="0"），只有异常才写错误码
+# 若按"非 200 即失败"统计，daodao 占比高的模型会被误判成大面积失败
+# （实测本 gid 的 MiniMax-M4 有 69.3% 的请求是 daodao + status_code=0）。
+SUCCESS_STATUS_CODES = "200|0"
+
+# PRD §失败指标口径：只统计**模型调用失败**（网络错误 / 内部异常 / 推理资源过载），
+# 参数校验失败、鉴权失败、限流拒绝不计入。据此排除：
+#   400  客户端参数错误            2013 参数校验失败
+#   2064 下游 QoS admission 拒绝   2066 同类拒绝
+# 计入：5xx（内部异常 / 推理资源过载）、1000、-2（内部错误 / 超时）。
+# 注意：1000 / -2 / 2066 的确切含义未与 amadeus 侧确认，实测占比极小（本 gid 累计 <0.02%）。
+FAILURE_STATUS_CODES = "500|502|503|504|1000|-2"
+
+# 时延与成功/失败统一用 5m 滑窗（与原实现一致，见 docs §6.2）
+RATE_WINDOW = "5m"
 
 
 # ===========================================================================
 # PromQL 模板
 # ===========================================================================
-# 关键 label 语义（2026-08-02 实战摸清，**每个 metric 单独处理**）：
+# 关键 label 语义（2026-12-12 实测，**每个 metric 单独处理**）：
 #
-#   token_count_v2_* / op_first_reply_latency_v2_* /
-#   cache_hit_rate_* / text_tps_* /
-#   route_downstream_first_packet_* /
-#   ccv2_throughput / limit_rpm_report
-#       → model="MiniMax-M3"     （用真实模型名直接过滤）
+#   op_text_downstream_sla_*_gid  新族（替代已下线的 token_count_v2_* /
+#                                 op_first_reply_latency_v2_*）
+#       -> group_id + model 都是真实值，可直接过滤
+#       -> token 用量用 token_kind 区分：cache_read / input / output / reasoning
+#          （旧 token_count_v2_sum 用的是 type label，取值更多，含 route_* 变体）
+#       -> token_kind="input" 是**含缓存命中的总输入**；缓存命中部分是 cache_read。
+#          验证：同一 gid 旧文档记 input 12.8 亿 / cache 12.1 亿（命中率 95.4%），
+#          新值 input 45.86 亿 / cache_read 43.89 亿（95.71%），比例一致。
+#       -> 因此「总 token」= input + output + reasoning，**不含**再单独加 cache_read。
+#       -> 请求结果用 status_code 区分，成功口径见上面的 SUCCESS_STATUS_CODES
 #
-#   route_downstream_qps
-#       → model=~"ep-minimax-m3.*"（**没有 real_model label**，model 是 endpoint 实例名）
-#         模式：所有 m3 endpoint 实例（ep-minimax-m3-1136e9 / inferact-m3:... /
-#         modular-m3:... / togetherai-m3:... / togetherai-3-m3:... 等）
+#   op_first_reply_latency_*      v1 仍在，但 v2 已下线；首 token 时延改用
+#                                 op_text_downstream_sla_e2e_ttft_ms_gid_*（端到端）
 #
-# 模板用 `$gid` / `$model` 占位（fetch_metrics 时替换）。
-# 5m 滑窗：PRD 没有指定时间窗。当前固定 5m。
+#   route_downstream_qps          仍在，但 model label 已变成
+#                                 "endpoint:模型路径"（如 inferact-m31f:MiniMaxAI/...），
+#                                 旧的 M3_ENDPOINT_REGEX 会把 M3.1-Flash 误当成 M3，
+#                                 因此成功/失败不再用它。
+#
+#   text_tps_* / cache_hit_rate_* 仍在，但已不用于本接口：
+#                                 cache_hit_rate 对本 gid 的 M3 给出 0.78%，
+#                                 与 token 口径的 95.7% 严重矛盾，不可用。
 PROMQL_TEMPLATES: dict[str, dict] = {
     # ---------- 调用次数（累计） ----------
     MetricName.CALL_COUNT: {
-        "expr": 'sum(token_count_v2_count{group_id=~"$gid", model="$model"})',
+        "expr": 'sum(op_text_downstream_sla_status_total_gid{group_id="$gid", model="$model"})',
         "kind": "instant_value",
-        "note": "累计调用次数（token_count_v2_count）",
+        "note": "累计调用次数（所有 status_code 合计）",
     },
 
-    # ---------- 调用成功数（5m 滑窗 → 5min 内成功次数） ----------
-    # route_downstream_qps 里 model 是 endpoint 名（如 ep-minimax-m3-1136e9），
-    # 不能直接 model="MiniMax-M3"。改用 model=~M3_ENDPOINT_REGEX（所有 m3 endpoint 聚合）。
+    # ---------- 调用成功数（5m 滑窗） ----------
     MetricName.CALL_COUNT_SUCCESS: {
         "expr": (
-            'sum(rate(route_downstream_qps{group_id=~"$gid", model=~"M3_ENDPOINT", is_error="false"}[5m])) * 300'
+            'sum(rate(op_text_downstream_sla_status_total_gid'
+            '{group_id="$gid", model="$model", status_code=~"__SUCCESS__"}[__W__])) * 300'
         ),
         "kind": "instant_value",
-        "note": "5m 滑窗成功调用次数（所有 m3 endpoint 聚合）",
+        "note": "5m 滑窗成功调用次数（openai=200 + daodao=0）",
     },
 
     # ---------- 调用失败数（5m 滑窗） ----------
     MetricName.CALL_COUNT_FAILURE: {
         "expr": (
-            'sum(rate(route_downstream_qps{group_id=~"$gid", model=~"M3_ENDPOINT", is_error="true"}[5m])) * 300'
+            'sum(rate(op_text_downstream_sla_status_total_gid'
+            '{group_id="$gid", model="$model", status_code=~"__FAILURE__"}[__W__])) * 300'
         ),
         "kind": "instant_value",
-        "note": "5m 滑窗失败调用次数（所有 m3 endpoint 聚合）",
+        "note": "5m 滑窗失败调用次数（PRD 口径：仅模型调用失败）",
     },
 
     # ---------- 失败率 ----------
     MetricName.CALL_COUNT_FAILURE_PERCENT: {
         "expr": (
-            'sum(rate(route_downstream_qps{group_id=~"$gid", model=~"M3_ENDPOINT", is_error="true"}[5m])) '
+            'sum(rate(op_text_downstream_sla_status_total_gid'
+            '{group_id="$gid", model="$model", status_code=~"__FAILURE__"}[__W__])) '
             '/ '
-            'sum(rate(route_downstream_qps{group_id=~"$gid", model=~"M3_ENDPOINT"}[5m]))'
+            'sum(rate(op_text_downstream_sla_status_total_gid'
+            '{group_id="$gid", model="$model"}[__W__]))'
         ),
         "kind": "instant_value",
         "unit_hint": "百分比",
-        "note": "失败率（所有 m3 endpoint 聚合）",
+        "note": "失败率（分子分母同为 5m 滑窗）",
     },
 
-    # ---------- 首 token 时延 ----------
-    # 注意：op_first_reply_latency_v2_bucket 的 le 单位是**毫秒**（验证：le=1000 已能取到值），
-    # 所以 sum/count 出来的数值也是毫秒，不需要再 * 1000。
+    # ---------- 首 token 时延（端到端，单位毫秒） ----------
+    # le 单位已是毫秒（实测 le 含 1000 / 10000 / 120000），不需要再换算。
     MetricName.FIRST_TOKEN_DURATION: {
         "expr": (
-            'sum(rate(op_first_reply_latency_v2_sum{group_id=~"$gid", model="$model"}[5m])) '
+            'sum(rate(op_text_downstream_sla_e2e_ttft_ms_gid_sum{group_id="$gid", model="$model"}[__W__])) '
             '/ '
-            'sum(rate(op_first_reply_latency_v2_count{group_id=~"$gid", model="$model"}[5m]))'
+            'sum(rate(op_text_downstream_sla_e2e_ttft_ms_gid_count{group_id="$gid", model="$model"}[__W__]))'
         ),
         "kind": "instant_value",
         "unit_hint": "毫秒",
-        "note": "首 token 时延均值（5m 滑窗，单位毫秒）",
+        "note": "首 token 时延均值（端到端，5m 滑窗，单位毫秒）",
     },
     MetricName.FIRST_TOKEN_DURATION_P50: {
-        "expr": 'histogram_quantile(0.5, sum by(le) (rate(op_first_reply_latency_v2_bucket{group_id=~"$gid", model="$model"}[5m])))',
+        "expr": (
+            'histogram_quantile(0.5, sum by(le) (rate('
+            'op_text_downstream_sla_e2e_ttft_ms_gid_bucket{group_id="$gid", model="$model"}[__W__])))'
+        ),
         "kind": "instant_value",
         "unit_hint": "毫秒",
-        "note": "首 token 时延 p50（5m 滑窗，单位毫秒）",
+        "note": "首 token 时延 p50（端到端，5m 滑窗，单位毫秒）",
     },
     MetricName.FIRST_TOKEN_DURATION_P99: {
-        "expr": 'histogram_quantile(0.99, sum by(le) (rate(op_first_reply_latency_v2_bucket{group_id=~"$gid", model="$model"}[5m])))',
+        "expr": (
+            'histogram_quantile(0.99, sum by(le) (rate('
+            'op_text_downstream_sla_e2e_ttft_ms_gid_bucket{group_id="$gid", model="$model"}[__W__])))'
+        ),
         "kind": "instant_value",
         "unit_hint": "毫秒",
-        "note": "首 token 时延 p99（5m 滑窗，单位毫秒）",
+        "note": "首 token 时延 p99（端到端，5m 滑窗，单位毫秒）",
     },
 
-    # ---------- 增量 token 时延（per-token）----------
-    # PRD 想要的是"每生成一个 token 耗时"。Prometheus 上没有直接的 per-token latency。
-    # text_tps 单位是 token/s，倒数是 s/token，乘 1000 转 ms/token。
-    # 但 5min 滑窗下 text_tps 数值很低（≈0.05-0.1 token/s），倒数算出来 ms 量级看着大但合理（每 token 间隔数十秒）。
+    # ---------- 增量 token 时延（per-token，单位毫秒/token） ----------
+    # 均值：output_tps_v2 的 duration / tokens 两个 counter 相除（5m 滑窗），* 1000 转毫秒。
     MetricName.GEN_DURATION_PER_TOKEN: {
-        "expr": '(1 / histogram_quantile(0.5, sum by(le) (rate(text_tps_bucket{group_id=~"$gid", model="$model"}[5m])))) * 1000',
+        "expr": (
+            'sum(rate(op_text_downstream_sla_output_tps_v2_duration_seconds_total_gid'
+            '{group_id="$gid", model="$model"}[__W__])) '
+            '/ '
+            'sum(rate(op_text_downstream_sla_output_tps_v2_tokens_total_gid'
+            '{group_id="$gid", model="$model"}[__W__])) * 1000'
+        ),
         "kind": "instant_value",
         "unit_hint": "毫秒/token",
-        "derived": True,
-        "caveat": "由 text_tps histogram p50 倒数推导，非直采；含义与 PRD 略有偏差",
-        "note": "增量 token 时延均值（text_tps p50 倒数，单位毫秒/token）",
+        "note": "每 token 生成时延均值（duration/tokens，5m 滑窗，毫秒/token）",
     },
+    # 分位数：只能从 output_tps 直方图（单位 token/s，le ∈ 1..1000）取倒数。
+    # ⚠️ 时延与 tps 单调反向，所以 **时延 p99 = 1 / tps p01**，不是 1 / tps p99。
+    # 旧实现写成 1/histogram_quantile(0.99, text_tps)，方向反了，
+    # 会得到 p99 < p50 的荒谬结果（docs 里的二次验证数据 p50=100000 / p99=4098 就是证据）。
     MetricName.GEN_DURATION_PER_TOKEN_P50: {
-        "expr": '(1 / histogram_quantile(0.5, sum by(le) (rate(text_tps_bucket{group_id=~"$gid", model="$model"}[5m])))) * 1000',
+        "expr": (
+            '1000 / histogram_quantile(0.5, sum by(le) (rate('
+            'op_text_downstream_sla_output_tps_v2_gid_bucket{group_id="$gid", model="$model"}[__W__])))'
+        ),
         "kind": "instant_value",
         "unit_hint": "毫秒/token",
         "derived": True,
-        "caveat": "由 text_tps histogram p50 倒数推导",
-        "note": "增量 token 时延 p50（text_tps p50 倒数，单位毫秒/token）",
+        "caveat": "由 output_tps 直方图 p50 取倒数推导，非直采",
+        "note": "每 token 生成时延 p50（tps p50 倒数，毫秒/token）",
     },
     MetricName.GEN_DURATION_PER_TOKEN_P99: {
-        "expr": '(1 / histogram_quantile(0.99, sum by(le) (rate(text_tps_bucket{group_id=~"$gid", model="$model"}[5m])))) * 1000',
+        "expr": (
+            '1000 / histogram_quantile(0.01, sum by(le) (rate('
+            'op_text_downstream_sla_output_tps_v2_gid_bucket{group_id="$gid", model="$model"}[__W__])))'
+        ),
         "kind": "instant_value",
         "unit_hint": "毫秒/token",
         "derived": True,
-        "caveat": "由 text_tps histogram p99 倒数推导",
-        "note": "增量 token 时延 p99（text_tps p99 倒数，单位毫秒/token）",
+        "caveat": "由 output_tps 直方图 p01 取倒数推导（时延与 tps 单调反向），非直采",
+        "note": "每 token 生成时延 p99（tps p01 倒数，毫秒/token）",
     },
 
-    # ---------- token 用量 ----------
+    # ---------- token 用量（累计） ----------
     MetricName.USAGE_INPUT_TOKENS: {
-        "expr": 'sum(token_count_v2_sum{group_id=~"$gid", model="$model", type="input"})',
+        "expr": (
+            'sum(op_text_downstream_sla_token_count_total_gid'
+            '{group_id="$gid", model="$model", token_kind="input"})'
+        ),
         "kind": "instant_value",
-        "note": "输入 token 数（type=input）",
+        "note": "输入 token 数（token_kind=input，含缓存命中部分）",
     },
 
-    # ---------- 缓存命中 token 数 ----------
-    # token_count_v2_sum{type="cache"} 是 cache 命中累计 token 数（2026-08-02 验证）
     MetricName.USAGE_CACHED_TOKENS: {
-        "expr": 'sum(token_count_v2_sum{group_id=~"$gid", model="$model", type="cache"})',
+        "expr": (
+            'sum(op_text_downstream_sla_token_count_total_gid'
+            '{group_id="$gid", model="$model", token_kind="cache_read"})'
+        ),
         "kind": "instant_value",
-        "note": "缓存命中 token 数（type=cache）",
+        "note": "缓存命中 token 数（token_kind=cache_read）",
     },
 
+    # 总 token：**不能**简单把所有 token_kind 求和 —— input 已含缓存命中，
+    # 再加一次 cache_read 会重复计算（实测 M3 虚高 94%、M4 虚高 95%）。
+    # 口径取 input + output + reasoning，与自建看板「全量 TPM」定义一致，
+    # 也符合 PRD「输入 + 输出总 token 数」。
     MetricName.USAGE_TOTAL_TOKENS: {
-        "expr": 'sum(token_count_v2_sum{group_id=~"$gid", model="$model"})',
+        "expr": (
+            'sum(op_text_downstream_sla_token_count_total_gid'
+            '{group_id="$gid", model="$model", token_kind=~"input|output|reasoning"})'
+        ),
         "kind": "instant_value",
-        "note": "总 token 数（所有 type 合计）",
+        "note": "总 token 数（input + output + reasoning；input 已含缓存命中，不重复加 cache_read）",
     },
 
     # ---------- 缓存命中率 ----------
+    # 用 token 口径算：cache_read / input（input 含缓存命中）。
+    # 不再用 cache_hit_rate_*：该 series 对本 gid 的 M3 给出 0.78%，与 token 口径的
+    # 95.7% 严重矛盾，判定为不可用。
     MetricName.USAGE_CACHED_TOKENS_PERCENT: {
         "expr": (
-            'sum(rate(cache_hit_rate_sum{group_id=~"$gid", model="$model"}[5m])) '
+            'sum(op_text_downstream_sla_token_count_total_gid'
+            '{group_id="$gid", model="$model", token_kind="cache_read"}) '
             '/ '
-            'sum(rate(cache_hit_rate_count{group_id=~"$gid", model="$model"}[5m]))'
+            'sum(op_text_downstream_sla_token_count_total_gid'
+            '{group_id="$gid", model="$model", token_kind="input"})'
         ),
         "kind": "instant_value",
         "unit_hint": "百分比",
-        "note": "缓存命中率（5m 滑窗）",
+        "note": "缓存命中率（cache_read / input，累计 token 口径）",
     },
 }
 
@@ -218,8 +278,9 @@ class PrometheusBackend(DataSource):
         cfg = settings.MODEL_METRICS
         self.base_url: str = cfg["DATASOURCE_DSN"].rstrip("/")
         self.timeout_ms: int = cfg["DATASOURCE_QUERY_TIMEOUT_MS"]
-        # PRD 表格里的硬约束：本期固定 MiniMax-M3
-        self.model: str = MODEL_FIXED
+        # PRD 表格里的硬约束：本期固定 MiniMax-M3。
+        # 允许用 MODEL_METRICS_MODEL 覆盖（只影响查询哪个模型，不影响对外指标名）。
+        self.model: str = cfg.get("MODEL") or MODEL_FIXED
 
     # ------------------------------------------------------------------
     def fetch_metrics(
@@ -272,7 +333,9 @@ class PrometheusBackend(DataSource):
                     tpl["expr"]
                     .replace("$gid", gid)
                     .replace("$model", self.model)
-                    .replace("M3_ENDPOINT", M3_ENDPOINT_REGEX)
+                    .replace("__SUCCESS__", SUCCESS_STATUS_CODES)
+                    .replace("__FAILURE__", FAILURE_STATUS_CODES)
+                    .replace("__W__", RATE_WINDOW)
                 )
 
                 value = self._query_value(expr)
@@ -335,10 +398,14 @@ class PrometheusBackend(DataSource):
             if v is None or v == "NaN":
                 continue
             try:
-                total += float(v)
-                any_valid = True
+                fv = float(v)
             except (TypeError, ValueError):
                 continue
+            if fv in (float("inf"), float("-inf")):
+                # 分母为 0 时 Prometheus 返回 ±Inf（失败率最常见），不当成有效值
+                continue
+            total += fv
+            any_valid = True
 
         return total if any_valid else None
 
